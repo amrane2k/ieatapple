@@ -1,0 +1,41 @@
+name: Keep Render backend awake
+
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"→ Runs every 5 minutes
+
+  workflow_dispatch:
+
+
+permissions:
+  contents: write
+
+
+concurrency:
+  group: keepalive
+  cancel-in-progress: true
+
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping backend
+        run: |
+          curl -fsS --retry 3 --retry-delay 5 --max-time 90 https://ieatapple.onrender.com/api/health
+      - name: Heartbeat commit on keepalive branch
+        run: |
+          git clone --depth=1 "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" repo
+          cd repo
+          git checkout --orphan keepalive
+          git rm -rf --cached . >/dev/null 2>&1 || true
+          find . -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
+          mkdir -p .keepalive
+          date -u +"%Y-%m-%dT%H:%M:%SZ" > .keepalive/last_ping.txt
+          git add .keepalive/last_ping.txt
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Keepalive heartbeat"
+          git push --force origin keepalive
+

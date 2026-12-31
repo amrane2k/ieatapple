@@ -52,7 +52,7 @@ DEFAULTS = {
     "usdt_contract": "0x55d398326f99059fF775485246999027B3197955",
     "usdt_wallet": "",
     "usdt_decimals": 18,
-    "price_usdt": 5,
+    "price_usdt": 19,
     "bsc_rpc_urls": [
         "https://bsc-dataseed.binance.org",
         "https://bsc-dataseed1.defibit.io",
@@ -86,6 +86,53 @@ TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523
 ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
 TX_RE = re.compile(r"^0x[0-9a-fA-F]{64}$")
 IMEI_RE = re.compile(r"^\d{15}$")
+
+# Support list (keep in sync with new_r1nderpest.py):
+# - iPhones/iPads that support iOS 26: iOS 26.1 and older, and 18.7.2 and older
+# - iPhones/iPads that don't support iOS 26: iOS 18.7.2 and older
+IOS26_SUPPORTED_PRODUCT_RE = re.compile(r"^(?:iPhone1[2-8],\d+|iPad(?:8|1[1-7]),\d+)$", re.IGNORECASE)
+
+
+def parse_ios_version(version):
+    text = str(version or "").strip()
+    if not re.fullmatch(r"\d+(?:\.\d+){0,2}", text):
+        return None
+    parts = [int(p) for p in text.split(".")]
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts[:3])
+
+
+def check_bypass_support(product_type, ios_version):
+    """Validate device + iOS version against the published support list.
+
+    Returns (supported: bool, reason: str, supports_ios26: bool).
+    """
+    product = str(product_type or "").strip()
+    ver_text = str(ios_version or "").strip()
+    ver = parse_ios_version(ver_text)
+    if not product or not re.fullmatch(r"(?:iPhone|iPad)\d+,\d+", product, re.IGNORECASE):
+        return False, "Device model could not be verified.", False
+    if ver is None:
+        return False, "iOS version could not be verified.", False
+    supports_ios26 = bool(IOS26_SUPPORTED_PRODUCT_RE.match(product))
+    if supports_ios26:
+        if ver <= (18, 7, 2):
+            return True, f"iOS {ver_text} is supported (18.7.2 and older).", True
+        if (26, 0, 0) <= ver <= (26, 1, 0):
+            return True, f"iOS {ver_text} is supported (26.1 and older).", True
+        return (
+            False,
+            f"iOS {ver_text} is not supported on this device. Supported versions: iOS 26.1 and older, iOS 18.7.2 and older.",
+            True,
+        )
+    if ver <= (18, 7, 2):
+        return True, f"iOS {ver_text} is supported (18.7.2 and older).", False
+    return (
+        False,
+        f"iOS {ver_text} is not supported on this device. This device supports iOS 18.7.2 and older only.",
+        False,
+    )
 
 
 # ----------------------------------------------------------------------------
@@ -222,6 +269,10 @@ def init_db():
                     imei TEXT NOT NULL,
                     contact TEXT NOT NULL DEFAULT '',
                     udid TEXT NOT NULL DEFAULT '',
+                    device_name TEXT NOT NULL DEFAULT '',
+                    product_type TEXT NOT NULL DEFAULT '',
+                    ios_version TEXT NOT NULL DEFAULT '',
+                    storage TEXT NOT NULL DEFAULT '',
                     status TEXT NOT NULL,
                     price_usdt REAL NOT NULL,
                     network TEXT NOT NULL,
@@ -242,6 +293,16 @@ def init_db():
                 )
                 """
             )
+            # Migrate databases created by older versions of the server.
+            existing_cols = {r[1] for r in conn.execute("PRAGMA table_info(requests)").fetchall()}
+            for col, ddl in (
+                ("device_name", "TEXT NOT NULL DEFAULT ''"),
+                ("product_type", "TEXT NOT NULL DEFAULT ''"),
+                ("ios_version", "TEXT NOT NULL DEFAULT ''"),
+                ("storage", "TEXT NOT NULL DEFAULT ''"),
+            ):
+                if col not in existing_cols:
+                    conn.execute(f"ALTER TABLE requests ADD COLUMN {col} {ddl}")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_requests_imei ON requests(imei)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_requests_status ON requests(status)")
             conn.commit()
@@ -397,6 +458,10 @@ def row_to_request(row, include_token=False):
         "ok": True,
         "request_code": row["code"],
         "imei": row["imei"],
+        "device_name": row["device_name"] if "device_name" in row.keys() else "",
+        "product_type": row["product_type"] if "product_type" in row.keys() else "",
+        "ios_version": row["ios_version"] if "ios_version" in row.keys() else "",
+        "storage": row["storage"] if "storage" in row.keys() else "",
         "contact": row["contact"],
         "status": row["status"],
         "price_usdt": row["price_usdt"],
@@ -513,10 +578,17 @@ def notify_channel(text):
 
 
 def admin_request_message(row):
+    keys = row.keys() if row is not None else []
+    device_name = row["device_name"] if "device_name" in keys else ""
+    product_type = row["product_type"] if "product_type" in keys else ""
+    ios_version = row["ios_version"] if "ios_version" in keys else ""
+    storage = row["storage"] if "storage" in keys else ""
     return (
         "New unlock request\n\n"
         f"Order: {row['code']}\n"
         f"IMEI: {row['imei']}\n"
+        f"Device: {device_name or '-'} ({product_type or '-'})\n"
+        f"iOS: {ios_version or '-'} | Storage: {storage or '-'}\n"
         f"Contact: {row['contact'] or '-'}\n"
         f"Price: {row['price_usdt']:g} USDT ({row['network']})\n"
         f"Created: {row['created_at']}\n\n"
@@ -1087,8 +1159,25 @@ class ApiHandler(BaseHTTPRequestHandler):
         imei = re.sub(r"\s+", "", str(data.get("imei") or ""))
         contact = str(data.get("contact") or "").strip()[:120]
         udid = str(data.get("udid") or "").strip()[:80]
+        device_name = str(data.get("device_name") or "").strip()[:80]
+        product_type = str(data.get("product_type") or "").strip()[:40]
+        ios_version = str(data.get("ios_version") or "").strip()[:20]
+        storage = str(data.get("storage") or "").strip()[:40]
         if not IMEI_RE.match(imei):
             self._send_json(400, {"ok": False, "error": "IMEI must be exactly 15 digits."})
+            return
+        if not product_type or not ios_version:
+            self._send_json(
+                400,
+                {
+                    "ok": False,
+                    "error": "Device model and iOS version are required. Connect your iPhone and run the device check before registering an IMEI.",
+                },
+            )
+            return
+        supported, support_reason, _ = check_bypass_support(product_type, ios_version)
+        if not supported:
+            self._send_json(400, {"ok": False, "error": support_reason})
             return
         wallet = str(CONFIG.get("usdt_wallet") or "").strip()
         if not ADDRESS_RE.match(wallet):
@@ -1116,14 +1205,21 @@ class ApiHandler(BaseHTTPRequestHandler):
                     return
                 cur = conn.execute(
                     """
-                    INSERT INTO requests (imei, contact, udid, status, price_usdt, network, wallet, created_at, updated_at, ip)
-                    VALUES (?, ?, ?, 'pending_approval', ?, ?, ?, ?, ?, ?)
+                    INSERT INTO requests (
+                        imei, contact, udid, device_name, product_type, ios_version, storage,
+                        status, price_usdt, network, wallet, created_at, updated_at, ip
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 'pending_approval', ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         imei,
                         contact,
                         udid,
-                        float(CONFIG.get("price_usdt") or 5),
+                        device_name,
+                        product_type,
+                        ios_version,
+                        storage,
+                        float(CONFIG.get("price_usdt") or 19),
                         str(CONFIG.get("usdt_network") or "BEP20 (BNB Smart Chain)"),
                         wallet,
                         now,
